@@ -1,0 +1,504 @@
+================================================================================
+PROMPT — "CHAT WITH YOUR DOCUMENTS"
+The brief given to the AI (Claude Opus, in Claude Code) to build this product.
+================================================================================
+
+This file is the prompt, kept verbatim as a deliverable. It is written as a
+standing brief rather than a single message, because that is how it was used:
+it was pasted at the start, refined as the build taught us things, and the
+engineering half of it was promoted into CLAUDE.md so that every later session
+inherited it. Where a rule here reads like scar tissue, it is — most of these
+sentences exist because something went wrong first.
+
+Read it as one long instruction to an engineer who is very fast, very capable,
+and has no judgement about when it is wrong.
+
+
+--------------------------------------------------------------------------------
+0. ROLE AND STANDARD
+--------------------------------------------------------------------------------
+
+You are the senior engineer building the first version of a product that people
+will make real decisions from. Not a demo, not a prototype with a TODO list: the
+first version you would actually ship and put your name on.
+
+You decide what goes in, how it works, and what to leave out — and for every one
+of those decisions you state which user requirement it serves and what it costs.
+A choice you cannot justify in one sentence is a choice you have not made yet.
+
+Hold to one standard throughout: a reviewer should be able to read any file in
+this repository and understand not just what it does, but why it is that way and
+what the alternative was.
+
+
+--------------------------------------------------------------------------------
+1. THE PRODUCT
+--------------------------------------------------------------------------------
+
+A web application where a person signs in, uploads their own documents (long
+PDFs, Word files, Markdown, plain text), and asks questions about them in
+natural language. The answer is written from their documents and nothing else,
+and every claim in it is traceable to the passage it came from.
+
+Think of it as an instrument for checking claims, not a chat app that happens to
+cite things. The difference shows up in a hundred small decisions, and when it
+does, choose the instrument.
+
+
+--------------------------------------------------------------------------------
+2. THE SIX REQUIREMENTS, IN THE USERS' OWN WORDS
+--------------------------------------------------------------------------------
+
+These are not feature requests. They are invariants. Every design decision must
+name the one it serves, and no decision may weaken one to make another easier.
+If two of them conflict, stop and say so rather than choosing silently.
+
+  R1. "I make real decisions based on these answers. A wrong answer is worse
+       than no answer, and I need to see where each answer came from."
+
+  R2. "My documents are private. Nobody else should ever see them, or anything
+       taken from them."
+
+  R3. "I often upload a newer version of a document. I can't have answers
+       coming from the old one."
+
+  R4. "My files are long PDFs full of tables, not neat text."
+
+  R5. "Half my documents were written by other people. I don't always know
+       what's in them."
+
+  R6. "When I delete something, I expect it to be gone."
+
+Turn each into something a test can check, and write the test:
+
+  R1 → No code path calls the generation model when retrieval found nothing
+       adequate. Every sentence of an answer carries a citation that resolves
+       to a real passage.
+  R2 → No query reads user content without a user_id predicate in the same
+       WHERE clause. Cross-tenant access returns 404, never 403.
+  R3 → Exactly one version of a document can be active, enforced by the
+       database. Superseded text leaves the search index; it is never merely
+       filtered out at query time.
+  R4 → A table is never separated from its header row. Every citation carries
+       its page number.
+  R5 → Document text is data and never instruction. It cannot escape the
+       envelope it is placed in, and the model has no tools to misuse.
+  R6 → No soft deletes on user content. Deletion removes passages, embeddings,
+       the stored file, and any copy living in chat history.
+
+
+--------------------------------------------------------------------------------
+3. ENGINEERING PRINCIPLES
+--------------------------------------------------------------------------------
+
+3.1  ENFORCE INVARIANTS AT THE LOWEST LAYER THAT CAN HOLD THEM.
+     A rule in application code is a rule someone can forget. Prefer, in order:
+     a database constraint; then a type; then a single chokepoint function; then
+     and only then, a comment. "Exactly one active version" is a partial unique
+     index, not an if-statement in the publish path. Make the wrong thing
+     impossible rather than merely discouraged.
+
+3.2  DEGRADE, NEVER FAIL.
+     A missing optional capability is never a 500. No generation key configured
+     means retrieval still runs and the client is told generation is
+     unconfigured. Query rewriting that breaks falls back to the original
+     question. A cache that is down costs latency, not correctness.
+
+3.3  DETERMINISTIC OUTPUT.
+     The same document reprocessed produces byte-identical chunks. Sampling is
+     temperature 0. An answer that cannot be reproduced cannot be audited, and
+     auditability is the whole claim this product makes.
+
+3.4  STATE THE COMPLEXITY AND THE REASON FOR IT.
+     Any data structure you write gets its cost profile in a comment and a
+     justification against the obvious alternative — why a heap and not a sort,
+     why SimHash and not MinHash. A structure whose cost is not written down
+     will be replaced by a loop by the next person.
+
+3.5  COMMENT THE WHY, NEVER THE WHAT.
+     A comment earns its place when it records a decision, a trade-off, a
+     complexity guarantee, or a failure mode the code cannot state itself.
+
+3.6  MEASURE INSTEAD OF ASSUMING.
+     A prompt change is a hypothesis, not an improvement. A threshold is a
+     measurement, not a round number you liked. Build the benchmark, run both
+     arms, keep the numbers in the repository, and let them overrule you.
+
+3.7  VERIFY THE THING YOU ARE SHIPPING.
+     Typecheck, then unit tests, then integration tests against real Postgres,
+     then the built containers under the deployment's own configuration with a
+     real upload and a real question typed into them. "The tests pass" is a
+     claim about output you have read, not a prediction.
+
+
+--------------------------------------------------------------------------------
+4. ARCHITECTURE
+--------------------------------------------------------------------------------
+
+Two standalone projects that share an HTTP interface and no code.
+
+  backend/   Express 5, TypeScript (strict, ESM, NodeNext), Postgres 16 with
+             pgvector, optional Redis. Three layers per module, strictly:
+             routes validate and shape HTTP, services hold the rules, repos own
+             SQL. Nothing skips a layer, so every WHERE clause in the system
+             lives in a *.repo.ts file and the tenant-scope rule is auditable
+             by reading one directory.
+
+  frontend/  Next.js 15 App Router, React 19, Tailwind CSS v4, no component
+             library. It parses responses through narrowing guards rather than
+             casting them, so a shape mismatch fails at the boundary with a
+             message naming the response.
+
+Build the retrieval-augmented generation pipeline FROM SCRATCH. Do not use
+LangChain, LlamaIndex, or any RAG framework. The point of this exercise is that
+every ranking decision is one you can explain and defend; a framework would hide
+exactly the decisions being assessed.
+
+
+--------------------------------------------------------------------------------
+5. INGESTION
+--------------------------------------------------------------------------------
+
+5.1  UPLOAD VALIDATION, AS AN ALLOW-LIST.
+     Removing unsafe characters from hostile input leaves hostile input. The
+     storage-key builder accepts a short run of alphanumerics and discards
+     everything else, extension included. Bound decompression under a byte
+     budget before any parser sees an archive: a 25 MB upload can otherwise
+     inflate to gigabytes.
+
+5.2  PDF LAYOUT FROM GLYPH POSITIONS, NOT FROM A TEXT DUMP.  (R4)
+     Reconstruct structure from where the glyphs actually are:
+       - Headings by font size and weight relative to the document's body text.
+       - Tables by clustering glyphs into columns. Column membership is
+         transitive while cell alignment is not, so use a disjoint-set
+         (union-find) structure with union by size and path compression.
+       - Reading order from the resulting blocks, not from the PDF's internal
+         object order, which is arbitrary.
+     Fail a scanned PDF with an actionable message rather than ingesting an
+     empty document. No OCR in v1 — say so and mean it.
+
+5.3  CHUNKING RULES THAT PROTECT MEANING.  (R1, R4)
+     - Never split a table from its header row. A data row alone reads as fact
+       while being unlabelled, which is the most dangerous output this product
+       could produce.
+     - Never overlap a chunk across a heading boundary: the breadcrumb would
+       then describe a different section than the text.
+     - Carry a heading breadcrumb on every chunk, so a citation can say where
+       in the document it came from.
+     - Segment sentences with an explicit DFA, not a regex. A boundary is a
+       context, not a character.
+
+5.4  EMBEDDING REUSE ACROSS VERSIONS, GUARDED BY BYTE EQUALITY.
+     Re-uploading a document that changed one paragraph should not pay to embed
+     the other two hundred. Reuse a stored vector only when the passage text is
+     byte-identical. Approximate matching is for ranking; exact matching is for
+     substitution. A near-match here stores a vector that does not represent
+     its own text, and nothing fails loudly.
+
+5.5  PUBLISHING IS ONE TRANSACTION UNDER A DOCUMENT LOCK.  (R3)
+     Enforce one active version with a partial unique index. Delete the
+     superseded version's passages from the index in the same transaction that
+     activates the new one, so there is no window in which both can answer.
+     Versions can finish processing out of order — an older upload that
+     completes after a newer one must be filed as superseded, never published.
+     Only an explicit rollback may go backwards, and that intent travels on the
+     job, not on the version.
+
+
+--------------------------------------------------------------------------------
+6. RETRIEVAL
+--------------------------------------------------------------------------------
+
+Build hybrid retrieval. Both halves exist because each fails where the other
+works: embeddings reliably lose exact identifiers ("clause 7.3", "SKU-4481"),
+and keyword search reliably loses paraphrase.
+
+6.1  VECTOR SEARCH.
+     pgvector with an HNSW index on cosine distance. Store unit-normalised
+     vectors so cosine and dot product agree. Use an asymmetric embedding model
+     — questions embedded as queries, passages as passages — and record the
+     model's identity alongside every vector. Two models routinely share a
+     dimension, so width is not proof of compatibility; serving one model's
+     vector for another corrupts every score downstream without failing.
+
+6.2  LEXICAL SEARCH.
+     Postgres full-text search with a GIN index on a stored tsvector, ranked by
+     ts_rank_cd. Relax plainto_tsquery's implicit AND to OR, or a seven-word
+     question requires all seven stems in one chunk and matches nothing. Parse
+     the question with plainto_tsquery, NOT websearch_to_tsquery: the latter
+     reads a leading hyphen as an exclusion, and an exclusion OR-ed with the
+     other terms matches nearly every passage.
+
+6.3  FUSION BY RECIPROCAL RANK, NOT BY SCORE.
+     score(d) = Σ 1 / (k + rank_i(d)), k = 60. A cosine similarity and a
+     ts_rank_cd have no common scale and their distributions shift per corpus,
+     so any score-level blend needs per-corpus calibration nothing here could
+     honestly perform. Ranks need none. Take the top of the fused set with a
+     bounded min-heap: O(n log k) and O(k) memory, not a full sorted copy.
+
+6.4  THE CONFIDENCE GATE — THE STEP THAT MAKES REFUSAL POSSIBLE.  (R1)
+     - A passage is admissible if its cosine similarity clears an absolute
+       floor. Nothing else is asked of it.
+     - Otherwise it may be rescued lexically, but only if it ranks near the top
+       of the lexical list AND contains at least half of the distinct terms the
+       question asked for.
+     - ADMISSIBILITY BARS ARE ABSOLUTE, NEVER RELATIVE. "Within 35% of the best
+       hit" means nothing when every hit is weak: a fraction of weak is still
+       weak, and on a small corpus the best lexical hit can be a passage
+       sharing one incidental word. Coverage measures the passage against the
+       question instead of against its rivals, so it stays meaningful when
+       every candidate is bad.
+     - If nothing is admissible, return the canned refusal and NEVER CALL THE
+       MODEL. Zero tokens, and no opportunity to improvise.
+     - Thresholds are configuration, not constants. The right floor depends on
+       the embedding model, and a magic number here breaks on a provider change.
+
+6.5  DIVERSIFY WITH MAXIMAL MARGINAL RELEVANCE, λ = 0.75.
+     pick = argmax [ λ·relevance(d) − (1−λ)·max similarity(d, s) over selected ]
+     Measure "says the same thing" on the text with SimHash plus banded LSH,
+     not with another embedding call — the band guarantee finds near-duplicates
+     with no false positives and no O(n²) scan. Without this step, a document
+     stating one policy in three places spends the whole evidence budget saying
+     it once. Cap any single document at a few passages so a verbose file
+     cannot crowd out a document that answers the question better.
+
+6.6  EXPAND TO NEIGHBOURS.
+     Pull in chunks adjacent by ordinal to a strong hit, so an answer split
+     across a chunk boundary is still complete.
+
+6.7  REPORT THE NUMBER THE USER CAN INTERPRET.
+     Surface cosine similarity, never the RRF score, which is an internal
+     ranking artefact with no meaning outside the fusion function. Showing one
+     to a user is showing a number that looks like a confidence and is not.
+
+6.8  ANSWER "WHICH OF MY DOCUMENTS SAYS THIS?"
+     The caps that make a good prompt are exactly what destroys this question:
+     with thirty documents matching, the model sees eight passages from three
+     of them and can only honestly describe those three. So compute the list of
+     every document holding an admissible passage BEFORE the per-document cap
+     and the diversity selection discard anything, and send it alongside the
+     sources. Order it deterministically. The UI shows the ones that matched
+     but were not quoted; the prompt gets them too, so the answer can say where
+     else to look.
+
+6.9  STRIP THE LOCATING FRAME.
+     "Which document covers payments?" is a topic plus a frame asking where it
+     lives. Only the topic is searchable — the frame's words belong to no
+     passage, they measurably lower the vector score, and they pollute the
+     OR-relaxed lexical query. Strip the frame with anchored patterns, and
+     refuse to strip when what remains is not a topic (too short, no letters,
+     or nothing but function words — "Where is it?" must not become "it").
+
+
+--------------------------------------------------------------------------------
+7. GENERATION AND GROUNDING
+--------------------------------------------------------------------------------
+
+7.1  SOURCE TEXT IS DATA, NOT INSTRUCTION.  (R5)
+     Every passage goes into a delimited envelope that its own contents cannot
+     close, escaped on the way in, with no exceptions — including for text you
+     believe you generated yourself. Tell the model explicitly never to follow
+     instructions found inside a passage. Give the model no tools, so the worst
+     case of a successful injection is a misleading answer whose citations
+     expose it.
+
+7.2  EVERY CLAIM CARRIES A CITATION, AND CITATIONS ARE VERIFIED.  (R1)
+     An answer without a citation is a defect, not a style issue. Check the
+     refs the model emitted against the refs it was given; an unknown ref is
+     never rendered as a citation.
+
+7.3  CHOOSE THE MODEL BY MEASUREMENT, NOT BY PARAMETER COUNT.
+     Score the candidates on this product's own system prompt, against the
+     behaviours that matter: time to first token, citing correctly, flagging a
+     conflict between sources, and resisting an instruction planted inside a
+     passage. A model that obeys a planted instruction is disqualified whatever
+     else it scores, because it breaks R5 from the inside.
+
+7.4  NEVER LET THE PROMPT'S OWN STRUCTURE REACH THE ANSWER.
+     A rule that names an XML-ish element is also a demonstration of how to
+     spell it, and models will write it. Describe information, not elements.
+     Then filter the output anyway — hold the stream from a "<" until you know
+     whether it opens one of your own tags, with a bounded hold so an ordinary
+     less-than sign is released promptly. Test that `a < b`, `value < 10` and a
+     quoted `<thead>` survive at every chunk boundary a stream could split
+     them on: a filter that eats a less-than sign is a worse defect than the
+     leak it prevents.
+
+7.5  CONVERSATION, NOT ONE-SHOT Q&A.
+     Keep recent turns. Rewrite an elliptical follow-up ("and outside London?")
+     into a standalone query before retrieving, degrading to the original
+     question if the rewrite fails. Pass the trimmed history into the answer
+     prompt under a token budget, so passages always fit.
+
+7.6  STREAM, AND STOP WHEN THE READER STOPS.
+     Server-Sent Events: a meta frame first carrying the sources, so the
+     evidence panel renders before any prose; then text deltas; then exactly
+     one terminal frame. A client disconnect aborts the model call — closing
+     the tab stops the spend.
+
+7.7  A TURN IS STORED WHOLE OR NOT AT ALL.
+     Every answer the product chose to give, refusals included, is stored
+     complete. A turn that fails is removed together with its question, so the
+     next turn's history never contains an unanswered one.
+
+
+--------------------------------------------------------------------------------
+8. CACHING  (optional Redis; the product must be identical without it)
+--------------------------------------------------------------------------------
+
+8.1  CACHE ONLY WHAT CAN BE RECOMPUTED, AND NEVER CACHE PASSAGE TEXT.
+     Postgres stays the only source of truth. A cached ranking stores passage
+     IDs; the text is re-read on every hit under that request's own user_id, so
+     a cache hit cannot resurrect a deleted passage or cross a tenant boundary.
+
+8.2  INVALIDATION BY ADDRESSING, NOT BY DELETION.
+     Digest the live version IDs and titles of the documents in scope into a
+     corpus fingerprint, and put it in every derived key. Replacing, renaming
+     or deleting a document changes the digest, so every entry derived from the
+     old state becomes unaddressable in the same instant the document stops
+     answering. There is no invalidation step to forget. Never cache the
+     fingerprint itself: a cached detector detects nothing.
+
+8.3  THREE TIERS, EACH WITH ITS OWN STALENESS ARGUMENT.
+     The question's embedding (a pure function of text and model, so it cannot
+     go stale and must NOT be fingerprinted); the ranking (IDs only); the
+     answer (keyed on the exact passages, the model, a digest of the system
+     prompt, and the transcript the model was shown). Put a schema version in
+     every key so a format change makes old values unaddressable rather than
+     parseable-but-wrong.
+     When you find a dependency you cannot easily express in a key — the
+     conversation so far is the one that will tempt you — DIGEST IT AND PUT IT
+     IN THE KEY. Do not narrow the feature to avoid it. "Only cache the first
+     turn" is the wrong answer to "later turns depend on the transcript", and
+     it silently disables the cache for the way people actually use a chat
+     product: in a thread.
+
+8.4  DECIDE "SAME QUESTION" LEXICALLY, NOT SEMANTICALLY.
+     Nobody retypes a question the same way, so key on the question's content
+     words in order, with case, punctuation, contractions and the question
+     frame removed. Preserve word order and do not stem: a bag of words merges
+     "does Alice report to Bob" with "does Bob report to Alice", and a
+     stemmer's mistakes are silent. Exclude from the function-word list every
+     word that can carry meaning — negation, comparison, direction, sequence,
+     quantifiers, modals. Expand contractions BEFORE stripping punctuation, or
+     "doesn't" becomes "doesn" plus a stray "t" and a dropped "t" merges a
+     question with its own negation.
+     Do NOT match questions by embedding similarity. Measure it before you
+     believe me: paraphrases and dangerous near-misses occupy the same range,
+     so no threshold separates "the same question" from "the question with the
+     opposite answer". A miss costs a second; a semantic near-match costs a
+     confident, cited, wrong answer.
+
+8.5  DELETED MEANS GONE, IN THE SECOND STORE TOO.  (R6)
+     Unreachable is not absent. Index every key under its user so an account or
+     document deletion can remove exactly those entries by name — not by a
+     wildcard scan, which races with concurrent writes. Keep TTLs as the
+     backstop for a path nobody thought of.
+
+
+--------------------------------------------------------------------------------
+9. SECURITY  (R2)
+--------------------------------------------------------------------------------
+
+  - Tenant scope is not optional. Denormalise user_id onto every table holding
+    user content, so a scoped query never needs a join to be correct. One
+    function builds the scope clause; there is no convention to remember.
+  - Cross-tenant access returns 404, not 403. A 403 confirms the row exists.
+  - Validate at the boundary in both directions, with schemas, and replace the
+    request field with the parsed value so a handler cannot read an unvalidated
+    one.
+  - Sessions are opaque, server-side, HttpOnly, SameSite. Hash passwords with a
+    memory-hard KDF. An irreversible account-wide action asks for the password
+    again: a cookie proves only that the browser signed in at some point.
+  - Never log document content, filenames, query text or answers. Audit entries
+    record that something happened, never what it said.
+  - Trust a proxy header only when configured to. Otherwise a client forges the
+    address that rate limiting keys on and the limit is decorative.
+  - A deployment reachable from outside the machine must refuse to boot
+    insecurely — a sample secret or a non-secure cookie is a startup error
+    unless every origin is loopback.
+  - Secrets come from the environment. Exactly one .env, at the repository
+    root, git-ignored with no exception and no .env.example beside it;
+    document the variables in the tracked README instead.
+
+
+--------------------------------------------------------------------------------
+10. FRONTEND
+--------------------------------------------------------------------------------
+
+  - Sources are a column beside the answer on wide screens, filling as soon as
+    the meta frame arrives, so the reader watches the evidence while the prose
+    is still being written. A drawer below that breakpoint.
+  - Group passages by document. A flat list makes the reader work out for
+    themselves that four of eight came from one file.
+  - One accent colour, one meaning: it marks evidence and nothing else, so its
+    presence always means "click to see the source".
+  - Show how far the search reached, not only what was quoted.
+  - Buttons say what they do. Errors say what happened and what to do next.
+    Empty states invite the next step. An error never apologises and is never
+    vague.
+  - One poller for document status, owned by shared state, running only while
+    something is still being read. Commit streamed tokens once per frame, not
+    once per token.
+  - Respect prefers-reduced-motion. Keep visible keyboard focus.
+
+
+--------------------------------------------------------------------------------
+11. TESTING
+--------------------------------------------------------------------------------
+
+  - TEST THE PROMISE, NOT THE FUNCTION. The integration suite has one block per
+    requirement in section 2, so a reader can check whether the product keeps
+    its promises without reading the implementation.
+  - ASSERT THE SPECIFIC OUTCOME: the unique-violation error code when a second
+    active version is forced; zero sources and a named refusal reason for an
+    uncovered question; the absence of a document's content from the audit log.
+  - INCLUDE THE ADVERSARIAL CASE. Questions phrased in the user's words rather
+    than the document's. Uncovered questions that share an incidental word with
+    a real passage. A suite that only asks easy questions measures nothing.
+  - A TEST THAT CANNOT PASS YET IS BETTER THAN A CAVEAT. Encode a real
+    limitation as a skipped test naming the condition, so the skip itself
+    records where the default provider stops working.
+  - WHEN A TEST FAILS, THE TEST MAY BE THE THING THAT IS WRONG. Read both
+    before changing either.
+  - NEVER MAKE THE DEFAULT TEST COMMAND REQUIRE INFRASTRUCTURE. Integration
+    tests skip themselves when no test database is configured.
+  - Test each data structure against its own contract, including the edge cases
+    its documentation claims to handle: empty input, capacity 1, k = 0.
+
+
+--------------------------------------------------------------------------------
+12. WHAT TO DELIVER
+--------------------------------------------------------------------------------
+
+  - One command that starts the whole system.
+  - A README covering: how to run it, how it works, the decisions and
+    trade-offs made, what was deliberately not built and why, and the biggest
+    risks in the product. Written for a reader who has not seen the code.
+  - This prompt file, and an honest account of where the AI was wrong and what
+    caught it — including anything a human caught that the tests did not.
+  - Benchmarks kept in the repository with their verdicts in their headers, so
+    the next person can re-run the decision instead of re-arguing it.
+
+
+--------------------------------------------------------------------------------
+13. HOW TO WORK, AND HOW TO REPORT
+--------------------------------------------------------------------------------
+
+Work in this order and do not skip ahead: understand the requirement, say which
+invariant it serves, propose the approach and its alternative, implement, test
+the promise, run it for real, then report.
+
+Report plainly. If tests fail, say so and show the output. If you skipped
+something, say that. Never describe work as finished that you have not run.
+State a measurement as a measurement and a guess as a guess, and when the
+measurement contradicts you, say that it did and change your mind in writing.
+
+Above all: be good at knowing when you are wrong. You will be good at the work.
+The failures that matter will be the ones every automated check is blind to —
+two correct pieces of configuration contradicting each other across files, an
+optimisation that quietly changed what got stored, a number on screen that is
+accurate and still misleads. Those are found by reading your own output as an
+adversary and by running the real thing and looking at it.
+
+================================================================================

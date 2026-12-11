@@ -1,0 +1,14 @@
+# Editor and OS noise. Each project has its own .gitignore for its build
+# output and dependencies; this file covers only what belongs to neither.
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Never commit configuration. The project has exactly one .env, at this root,
+# and it holds real keys. There is no .env.example: the variables are
+# documented in README.md instead. No exception below — nothing env-shaped
+# can be tracked.
+.env
+.env.*

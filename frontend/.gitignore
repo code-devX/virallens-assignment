@@ -1,0 +1,19 @@
+# dependencies and build output
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# Secrets and local configuration. Configuration lives in the single .env at
+# the repository root, never here, and is never committed. No exception
+# below, so an .env created here by mistake still cannot be tracked.
+.env
+.env.*
+
+*.log
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/

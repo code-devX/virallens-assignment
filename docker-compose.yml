@@ -1,0 +1,119 @@
+# One command starts everything:
+#
+#   docker compose up --build
+#
+# Four services. The frontend and backend are each built from their own
+# project; Postgres and Redis are stock images. The frontend is given the
+# backend's URL and talks to it over HTTP; neither build can see the other's
+# source.
+#
+# Configuration is the single .env at this root — the project has no second one
+# and no .env.example, since the file holds real keys and is never committed.
+# README.md documents every variable. To add a model key or a real embedding
+# provider, create it and set the key:
+#
+#   NVIDIA_API_KEY=nvapi-...
+#
+# The file is optional: without it, every setting falls back to a working
+# default and the app runs with retrieval and citations but no written answers.
+name: virallens-docchat
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: docchat
+      POSTGRES_PASSWORD: docchat
+      POSTGRES_DB: docchat
+    # Published on 5433 so it cannot collide with a Postgres already running on
+    # the host's 5432. Inside the network the services still use 5432.
+    ports: ["5433:5432"]
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docchat -d docchat"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  cache:
+    image: redis:7-alpine
+    # `--save ""` turns snapshotting off. Everything in here is derived and
+    # rebuildable — a question's embedding, a ranking, an answer — so paying
+    # for durability would buy nothing, and a restart simply starts cold.
+    #
+    # The memory cap and LRU eviction are the important part: without them a
+    # cache grows until the host complains, and the failure arrives as an
+    # out-of-memory kill rather than as an eviction.
+    command: >
+      redis-server --save ""
+                   --appendonly no
+                   --maxmemory 256mb
+                   --maxmemory-policy allkeys-lru
+    # Published on 6380 so it cannot collide with a Redis already running on
+    # the host's 6379. Inside the network the services still use 6379.
+    ports: ["6380:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+    depends_on:
+      db: { condition: service_healthy }
+      # Not `service_healthy`: the cache is optional, and a Redis that is slow
+      # to start must not hold up the API. The client connects lazily and the
+      # app serves every request uncached until it answers.
+      cache: { condition: service_started }
+    # Keys, models and tuning. Optional — a missing file is not an error.
+    env_file:
+      - path: ./.env
+        required: false
+    # The container's own wiring. Listed here because it must win over
+    # the root .env, whose values describe a local, non-container run.
+    #
+    # The origin is loopback-only, so the backend relaxes its secure-cookie and
+    # session-secret guards for this local demo and logs that it has done so.
+    # A non-loopback WEB_ORIGIN re-arms both guards.
+    #
+    # Nothing that the root .env should be able to set is named here: Compose
+    # resolves a variable named in this block but unset in the shell to null,
+    # which would erase the value from the file.
+    environment:
+      NODE_ENV: production
+      API_PORT: "4000"
+      DATABASE_URL: postgres://docchat:docchat@db:5432/docchat
+      REDIS_URL: redis://cache:6379
+      STORAGE_DIR: /data/storage
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+      SESSION_SECRET: ${SESSION_SECRET:-dev-only-insecure-secret-change-me-0123456789abcdef}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    ports: ["4000:4000"]
+    volumes:
+      - file-data:/data/storage
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000/api/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Read by the browser, so it must be an address the browser can reach —
+        # not the Docker service name. Baked in at build time.
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:4000}
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    ports: ["3000:3000"]
+
+volumes:
+  db-data:
+  file-data:
